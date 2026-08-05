@@ -126,6 +126,52 @@ fn test_process_pair_reports_no_overlap_as_empty_success() {
 }
 
 #[test]
+fn test_process_pair_reports_mismatch_rejection_as_empty_success() {
+    let mut asm = Assembler::default();
+    let pair = PairInput::new(
+        rec(
+            "read-mismatch-rejected",
+            "ACGTTGCAGATCTGACCTGAATCGTACGAGTCTAGCGTAT",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ),
+        rec(
+            "read-mismatch-rejected",
+            "GTACGCTAGACTCGTACGATTCAGGTCAGATCTGCAATGA",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ),
+    );
+
+    assert!(
+        asm.process_pair(&pair)
+            .expect("validation rejection should be an ordinary unmerged outcome")
+            .is_none()
+    );
+}
+
+#[test]
+fn test_process_pair_reports_uninformative_overlap_as_empty_success() {
+    let mut asm = Assembler::default();
+    let pair = PairInput::new(
+        rec(
+            "read-uninformative-overlap",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ),
+        rec(
+            "read-uninformative-overlap",
+            "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT",
+            "IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII",
+        ),
+    );
+
+    assert!(
+        asm.process_pair(&pair)
+            .expect("uninformative overlap should be an ordinary unmerged outcome")
+            .is_none()
+    );
+}
+
+#[test]
 fn test_process_iter_singleton_no_overlap_matches_process_pair_empty_success() {
     let overlap = OverlapParams::default()
         .with_min_overlap(4)

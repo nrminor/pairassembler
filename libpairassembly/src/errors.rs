@@ -173,10 +173,8 @@ pub enum ValidationError {
     /// Error for when a given overlap is assessed in terms of its sequence complexity as well as
     /// its rate of mismatches over the overlap's length and found to have too many mismatches.
     #[error(
-        "Overlap encountered with a mismatch rate, {observed_error_rate}, that was higher than the \
- maximum expected error rate for the overlap, {maximum_expected_error_rate}, given its sequence \
- complexity, the provided K of {k}, and the provided minimum complexity score {min_complexity_score}. As such, this \
- overlap can justifiably be excluded from merging."
+        "Candidate overlap mismatch rate {observed_error_rate} exceeded the quality-aware \
+validation allowance {maximum_expected_error_rate}; this overlap should remain unmerged."
     )]
     ExcessiveObservedMismatchRate {
         min_complexity_score: usize,

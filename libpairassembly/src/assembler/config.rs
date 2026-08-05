@@ -3,8 +3,8 @@
 use std::marker::PhantomData;
 
 use crate::{
-    OverlapParams, OverlapValidator, Result, correct::CorrectionParams, merge::MergeParams,
-    overlap::AssemblyScratch, read::OwnedSequenceRead,
+    Error, OverlapParams, OverlapValidator, Result, correct::CorrectionParams,
+    errors::ValidationError, merge::MergeParams, overlap::AssemblyScratch, read::OwnedSequenceRead,
 };
 
 use super::{PairInput, PairReady, ProcessIter, SeqRecordView, context::PairContext};
@@ -108,20 +108,30 @@ impl Assembler {
     /// # }
     /// ```
     ///
-    /// A pair with no acceptable overlap returns `Ok(None)` rather than an error.
+    /// A pair returns `Ok(None)` when overlap search finds no acceptable candidate or overlap
+    /// validation rejects the candidate.
     ///
     /// # Errors
     ///
-    /// Returns an error if pairing, overlap discovery, validation, merging, or
-    /// correction fail for this input pair. A successfully searched pair with no
-    /// overlap returns `Ok(None)`.
+    /// Returns an error if pairing, overlap discovery, merging, correction, or record construction
+    /// cannot complete. Expected overlap-search and validation rejections return `Ok(None)`.
     pub fn process_pair<R>(&mut self, pair: &PairInput<R>) -> Result<Option<OwnedSequenceRead>>
     where
         R: SeqRecordView,
     {
-        self.on_pair(pair)?
-            .find_overlap()?
-            .and_then_found(|overlap| overlap.validate()?.merge()?.correct()?.into_owned_read())
+        let Some(overlap) = self.on_pair(pair)?.find_overlap()?.found() else {
+            return Ok(None);
+        };
+        let validated = match overlap.validate() {
+            Ok(validated) => validated,
+            Err(Error::Validation(
+                ValidationError::InsufficientOverlapLength { .. }
+                | ValidationError::ExcessiveObservedMismatchRate { .. },
+            )) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let read = validated.merge()?.correct()?.into_owned_read()?;
+        Ok(Some(read))
     }
 
     /// Process an iterator of paired records with this assembler configuration.
