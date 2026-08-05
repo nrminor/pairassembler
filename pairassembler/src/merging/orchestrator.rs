@@ -1,7 +1,9 @@
 use std::{mem, time::Instant};
 
 use color_eyre::eyre::{Result, WrapErr, bail};
-use libpairassembly::{Assembler, OverlapSearch, OwnedSequenceRead, PairInput};
+use libpairassembly::{
+    Assembler, Error, OverlapSearch, OwnedSequenceRead, PairInput, errors::ValidationError,
+};
 use noodles::fastq::Record as FastqRecord;
 use rayon::prelude::*;
 use tracing::info;
@@ -136,10 +138,17 @@ impl<'request> MergeOrchestrator<'request> {
                             merged.correct()?.into_owned_read()?
                         }
                     } else {
-                        let Ok(validated) = overlap.validate() else {
-                            return Ok(PairAssemblyOutcome::Unmerged(
-                                UnmergedReason::OverlapRejectedByValidation,
-                            ));
+                        let validated = match overlap.validate() {
+                            Ok(validated) => validated,
+                            Err(Error::Validation(
+                                ValidationError::InsufficientOverlapLength { .. }
+                                | ValidationError::ExcessiveObservedMismatchRate { .. },
+                            )) => {
+                                return Ok(PairAssemblyOutcome::Unmerged(
+                                    UnmergedReason::OverlapRejectedByValidation,
+                                ));
+                            },
+                            Err(error) => return Err(error.into()),
                         };
 
                         let merged = validated.merge()?;
