@@ -262,16 +262,10 @@ impl OverlapValidator {
         Ok(ValidatedOverlap::new_unchecked(overlap, metrics))
     }
 
-    pub(crate) fn measure<T>(&self, target: &T) -> Result<ValidationMetrics>
-    where
-        T: HasPairOverlap + ?Sized,
-    {
-        target.validate_overlap_bounds()?;
-        let slices = target.pair_slices()?;
-        let bounds = target.overlap_bounds()?;
-        let (forward_sequence, reverse_sequence) = slices.sequences();
-        let (fwd_seq, rev_seq) = target.overlap_windows()?;
-        let (fwd_qual, rev_qual) = target.overlap_quality_windows()?;
+    pub(crate) fn measure(&self, overlap: &PairOverlap<'_, '_>) -> ValidationMetrics {
+        let (forward_sequence, reverse_sequence) = overlap.oriented_slices().sequences();
+        let (fwd_seq, rev_seq) = overlap.overlap_windows();
+        let (fwd_qual, rev_qual) = overlap.overlap_quality_windows();
 
         let min_informative_overlap_len =
             self.compute_min_informative_overlap_for_sequences(forward_sequence, reverse_sequence);
@@ -279,12 +273,12 @@ impl OverlapValidator {
         let expected_overlap_error_count =
             sum_expected_overlap_errors(fwd_seq, fwd_qual, rev_seq, rev_qual);
 
-        Ok(ValidationMetrics::new(
-            bounds.overlap_len(),
+        ValidationMetrics::new(
+            overlap.len(),
             min_informative_overlap_len,
             mismatch_count,
             expected_overlap_error_count,
-        ))
+        )
     }
 
     pub(crate) fn evaluate(&self, metrics: &ValidationMetrics) -> Result<()> {
@@ -342,7 +336,7 @@ impl OverlapValidator {
     where
         T: HasPairOverlap + ?Sized,
     {
-        let metrics = self.measure(target)?;
+        let metrics = self.measure(&target.pair_overlap());
         self.evaluate(&metrics)?;
         Ok(metrics)
     }
@@ -1151,12 +1145,8 @@ mod tests {
         .expect("low-quality overlap should satisfy overlap invariants");
 
         let validator = OverlapValidator::from_preset(ValidationPreset::Strict);
-        let high_metrics = validator
-            .measure(&high_overlap)
-            .expect("high-quality overlap should measure successfully");
-        let low_metrics = validator
-            .measure(&low_overlap)
-            .expect("low-quality overlap should measure successfully");
+        let high_metrics = validator.measure(&high_overlap);
+        let low_metrics = validator.measure(&low_overlap);
 
         assert!(
             low_metrics.expected_overlap_error_count()
@@ -1242,7 +1232,7 @@ mod tests {
         )
         .expect("full overlap");
         let validator = OverlapValidator::from_preset(ValidationPreset::Normal);
-        let metrics = validator.measure(&overlap).expect("valid windows");
+        let metrics = validator.measure(&overlap);
         assert_eq!(metrics.mismatch_count(), 3);
         // Flattening the groups can move the normal cutoff across three mismatches.
         let expected = f64::from(grouped_powf(forward, &[20; 25], true));

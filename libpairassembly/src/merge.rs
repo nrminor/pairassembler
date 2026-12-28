@@ -1,13 +1,11 @@
-use std::{cmp::Ordering, ops::Range};
+use std::cmp::Ordering;
 
 use crate::{
-    Result,
-    assembler::HasPairOverlap,
+    PairOverlap, Result,
     errors::MergeError::{
-        EmptyOverlapWindow, EqualQualityBaseDisagreement, MergeSequenceQualityLengthMismatch,
-        MergedLengthMismatch, OverlapWindowLengthMismatch,
+        EqualQualityBaseDisagreement, MergeSequenceQualityLengthMismatch, MergedLengthMismatch,
     },
-    overlap::{HasOrientedPairSlices, OverlapBounds},
+    overlap::HasOrientedPairSlices,
     prelude::utils::encode_fastq_quality_scores_in_place,
     read::OwnedSequenceRead,
 };
@@ -77,7 +75,7 @@ pub(crate) struct MergedConsensus {
     pub(crate) left_overhang_len: usize,
 }
 
-/// Borrowed normalized merge input projected from a pair-plus-overlap carrier.
+/// Borrowed normalized merge input projected from a checked overlap.
 ///
 /// `MergeView` is an internal normalization boundary rather than a domain object:
 /// it packages the exact slices and coordinate mappings needed by the cheap merge
@@ -99,44 +97,29 @@ struct MergeView<'a> {
     right_overhang_qual_rc: &'a [u8],
 }
 
-#[derive(Debug, Clone)]
-struct CheckedOverlapRanges {
-    fwd: Range<usize>,
-    rev_rc: Range<usize>,
-}
-
 impl<'a> MergeView<'a> {
-    fn from_pair_overlap<T>(input: &'a T) -> Result<Self>
-    where
-        T: HasPairOverlap + ?Sized,
-    {
-        input.validate_overlap_bounds()?;
-        let slices = input.pair_slices()?;
-        let bounds = input.overlap_bounds()?;
-
+    fn from_pair_overlap(overlap: &'a PairOverlap<'_, '_>) -> Self {
+        let slices = overlap.oriented_slices();
         let (fwd_seq, rev_seq_rc) = slices.sequences();
         let (fwd_qual, rev_qual_rc) = slices.quality_score_bytes();
+        let fwd_start = overlap.forward_start_offset();
+        let rev_end = overlap.bounds().reverse_range().end;
 
-        let ranges = CheckedOverlapRanges::from_bounds(bounds, fwd_seq.len(), rev_seq_rc.len())?;
-
-        ensure_seq_qual_lengths("forward", fwd_seq, fwd_qual)?;
-        ensure_seq_qual_lengths("reverse_rc", rev_seq_rc, rev_qual_rc)?;
-
-        Ok(Self {
+        Self {
             id: slices.pair_id(),
-            fwd_overlap_start: ranges.fwd.start,
+            fwd_overlap_start: fwd_start,
             fwd_read_len: fwd_seq.len(),
-            rev_overlap_start: ranges.rev_rc.start,
+            rev_overlap_start: overlap.reverse_start_offset(),
             rev_read_len: rev_seq_rc.len(),
-            left_overhang_seq: &fwd_seq[..ranges.fwd.start],
-            left_overhang_qual: &fwd_qual[..ranges.fwd.start],
-            fwd_overlap_seq: &fwd_seq[ranges.fwd.clone()],
-            fwd_overlap_qual: &fwd_qual[ranges.fwd],
-            rev_overlap_seq_rc: &rev_seq_rc[ranges.rev_rc.clone()],
-            rev_overlap_qual_rc: &rev_qual_rc[ranges.rev_rc.clone()],
-            right_overhang_seq_rc: &rev_seq_rc[ranges.rev_rc.end..],
-            right_overhang_qual_rc: &rev_qual_rc[ranges.rev_rc.end..],
-        })
+            left_overhang_seq: &fwd_seq[..fwd_start],
+            left_overhang_qual: &fwd_qual[..fwd_start],
+            fwd_overlap_seq: overlap.forward_sequence(),
+            fwd_overlap_qual: overlap.forward_qualities(),
+            rev_overlap_seq_rc: overlap.reverse_sequence(),
+            rev_overlap_qual_rc: overlap.reverse_qualities(),
+            right_overhang_seq_rc: &rev_seq_rc[rev_end..],
+            right_overhang_qual_rc: &rev_qual_rc[rev_end..],
+        }
     }
 
     #[inline]
@@ -212,40 +195,6 @@ impl<'a> MergeView<'a> {
     }
 }
 
-impl CheckedOverlapRanges {
-    fn from_bounds(bounds: OverlapBounds, fwd_len: usize, rev_rc_len: usize) -> Result<Self> {
-        let overlap_len = bounds.overlap_len();
-        if overlap_len == 0 {
-            return Err(EmptyOverlapWindow.into());
-        }
-
-        let fwd = bounds.forward_range();
-        let rev_rc = bounds.reverse_range();
-
-        if fwd.start >= fwd.end
-            || rev_rc.start >= rev_rc.end
-            || fwd.end > fwd_len
-            || rev_rc.end > rev_rc_len
-        {
-            return Err(OverlapWindowLengthMismatch {
-                fwd_len: fwd.end.saturating_sub(fwd.start),
-                rev_len: rev_rc.end.saturating_sub(rev_rc.start),
-            }
-            .into());
-        }
-
-        if fwd.len() != overlap_len || rev_rc.len() != overlap_len {
-            return Err(OverlapWindowLengthMismatch {
-                fwd_len: fwd.len(),
-                rev_len: rev_rc.len(),
-            }
-            .into());
-        }
-
-        Ok(Self { fwd, rev_rc })
-    }
-}
-
 impl MergedConsensus {
     /// Construct checked merged consensus parts.
     ///
@@ -298,12 +247,8 @@ impl OverlapMerger {
         Self { params }
     }
 
-    pub(crate) fn merge_consensus<T>(&self, input: &T) -> Result<MergedConsensus>
-    where
-        T: HasPairOverlap + ?Sized,
-    {
-        let view = MergeView::from_pair_overlap(input)?;
-        self.merge_consensus_view(&view)
+    pub(crate) fn merge_consensus(&self, overlap: &PairOverlap<'_, '_>) -> Result<MergedConsensus> {
+        self.merge_consensus_view(&MergeView::from_pair_overlap(overlap))
     }
 
     fn merge_consensus_view(&self, view: &MergeView<'_>) -> Result<MergedConsensus> {
@@ -425,7 +370,7 @@ fn distance_to_nearest_read_end(position: usize, read_len: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{CheckedOverlapRanges, MergeParams, MergeTiePolicy, MergeView, OverlapMerger};
+    use super::{MergeParams, MergeTiePolicy, MergeView, OverlapMerger};
     use crate::{
         Error, PairOverlap, Result,
         errors::MergeError,
@@ -562,7 +507,7 @@ mod tests {
     fn merge_with_default_params(
         validated: &ValidatedOverlap<'_, '_>,
     ) -> Result<super::MergedConsensus> {
-        OverlapMerger::new(MergeParams::default()).merge_consensus(validated)
+        OverlapMerger::new(MergeParams::default()).merge_consensus(validated.overlap())
     }
 
     fn merge_with_tie_policy(
@@ -570,7 +515,7 @@ mod tests {
         tie_policy: MergeTiePolicy,
     ) -> Result<super::MergedConsensus> {
         OverlapMerger::new(MergeParams::default().with_tie_policy(tie_policy))
-            .merge_consensus(validated)
+            .merge_consensus(validated.overlap())
     }
 
     fn oracle_merge(fixture: &MergeFixture) -> (Vec<u8>, Vec<u8>) {
@@ -791,8 +736,7 @@ mod tests {
             right_qual: "PQ".into(),
         });
 
-        let view = MergeView::from_pair_overlap(&validated)
-            .expect("merge view should construct from validated overlap");
+        let view = MergeView::from_pair_overlap(validated.overlap());
 
         assert_eq!(view.left_overhang_len(), 2);
         assert_eq!(view.overlap_len(), 4);
@@ -820,26 +764,6 @@ mod tests {
         assert_eq!(rev_overlap_qual, [54, 55, 56, 57]);
         assert_eq!(right, b"GG");
         assert_eq!(right_qual, [47, 48]);
-    }
-
-    #[test]
-    fn test_checked_overlap_ranges_rejects_forward_out_of_bounds() {
-        let result = CheckedOverlapRanges::from_bounds(OverlapBounds::new(4, 5, 0), 8, 8);
-
-        assert!(matches!(
-            result,
-            Err(Error::Merge(MergeError::OverlapWindowLengthMismatch { .. }))
-        ));
-    }
-
-    #[test]
-    fn test_checked_overlap_ranges_rejects_reverse_out_of_bounds() {
-        let result = CheckedOverlapRanges::from_bounds(OverlapBounds::new(4, 2, 0), 8, 3);
-
-        assert!(matches!(
-            result,
-            Err(Error::Merge(MergeError::OverlapWindowLengthMismatch { .. }))
-        ));
     }
 
     proptest! {

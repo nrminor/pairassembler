@@ -1,10 +1,9 @@
 //! Internal capability traits for post-overlap operation contracts.
 
 use crate::{
-    OverlapParams, OverlapValidator, PairOverlap, Result,
+    OverlapParams, OverlapValidator, PairOverlap,
     correct::{CorrectedMergedRead, CorrectedOrientedPair, CorrectionParams},
     merge::MergeParams,
-    overlap::{HasOrientedPairSlices, OrientedPairSlices, OverlapBounds},
     validate::{ValidatedOverlap, ValidationMetrics},
 };
 
@@ -51,39 +50,9 @@ pub(crate) trait AssemblyContext: PairState {
     }
 }
 
-/// Capability for exposing canonical oriented overlap slices for the current pair state.
+/// A checked overlap available by borrowing, without materializing mate evidence.
 pub(crate) trait HasPairOverlap: PairState {
-    type Slices: HasOrientedPairSlices;
-
-    fn pair_slices(&self) -> Result<&Self::Slices>;
-    fn overlap_bounds(&self) -> Result<OverlapBounds>;
-
-    fn validate_overlap_bounds(&self) -> Result<()> {
-        self.pair_slices()?
-            .validate_overlap_bounds(self.overlap_bounds()?)
-    }
-
-    fn overlap_windows(&self) -> Result<(&[u8], &[u8])> {
-        self.validate_overlap_bounds()?;
-        let slices = self.pair_slices()?;
-        let bounds = self.overlap_bounds()?;
-
-        Ok((
-            &slices.forward_sequence()[bounds.forward_range()],
-            &slices.reverse_sequence_rc()[bounds.reverse_range()],
-        ))
-    }
-
-    fn overlap_quality_windows(&self) -> Result<(&[u8], &[u8])> {
-        self.validate_overlap_bounds()?;
-        let slices = self.pair_slices()?;
-        let bounds = self.overlap_bounds()?;
-
-        Ok((
-            &slices.forward_quality_score_bytes()[bounds.forward_range()],
-            &slices.reverse_quality_score_bytes_rc()[bounds.reverse_range()],
-        ))
-    }
+    fn pair_overlap(&self) -> PairOverlap<'_, '_>;
 }
 
 /// Capability for exposing retained validation-stage metrics.
@@ -165,41 +134,21 @@ impl<V> AssemblyContext for CorrectedMergeContext<'_, '_, V> {
 impl private::Sealed for CorrectedMergedRead {}
 impl PairState for CorrectedMergedRead {}
 
-impl<'scratch, 'pair, R, V, M, C> HasPairOverlap
-    for PairContext<'scratch, 'pair, R, OverlapFound, V, M, C>
-{
-    type Slices = OrientedPairSlices<'pair, 'scratch>;
-
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(self.overlap().oriented_slices())
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.overlap().bounds())
+impl<R, V, M, C> HasPairOverlap for PairContext<'_, '_, R, OverlapFound, V, M, C> {
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        *self.overlap()
     }
 }
 
 impl<R, V> HasPairOverlap for CorrectedPairContext<'_, '_, R, V> {
-    type Slices = CorrectedOrientedPair;
-
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(&self.corrected_pair)
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.corrected_pair.overlap_bounds())
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        self.corrected_pair.pair_overlap()
     }
 }
 
-impl<'scratch, 'pair, V, C> HasPairOverlap for MergeContext<'scratch, 'pair, V, C> {
-    type Slices = OrientedPairSlices<'pair, 'scratch>;
-
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(self.overlap.oriented_slices())
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.overlap.bounds())
+impl<V, C> HasPairOverlap for MergeContext<'_, '_, V, C> {
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        self.overlap
     }
 }
 
@@ -207,38 +156,20 @@ impl private::Sealed for CorrectedOrientedPair {}
 impl PairState for CorrectedOrientedPair {}
 
 impl HasPairOverlap for CorrectedOrientedPair {
-    type Slices = Self;
-
-    fn pair_slices(&self) -> Result<&Self> {
-        Ok(self)
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(CorrectedOrientedPair::overlap_bounds(self))
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        self.into()
     }
 }
 
-impl<'pair, 'scratch> HasPairOverlap for PairOverlap<'pair, 'scratch> {
-    type Slices = OrientedPairSlices<'pair, 'scratch>;
-
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(self.oriented_slices())
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.bounds())
+impl HasPairOverlap for PairOverlap<'_, '_> {
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        *self
     }
 }
 
-impl<'pair, 'scratch> HasPairOverlap for ValidatedOverlap<'pair, 'scratch> {
-    type Slices = OrientedPairSlices<'pair, 'scratch>;
-
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(self.overlap().oriented_slices())
-    }
-
-    fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.overlap().bounds())
+impl HasPairOverlap for ValidatedOverlap<'_, '_> {
+    fn pair_overlap(&self) -> PairOverlap<'_, '_> {
+        *self.overlap()
     }
 }
 

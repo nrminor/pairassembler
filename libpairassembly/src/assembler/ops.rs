@@ -228,7 +228,7 @@ impl<'asm, 'pair> ValidateOp for CorrectedMergeContext<'asm, 'pair, Unvalidated>
         let metrics = match &self.evidence {
             MateEvidence::Corrected(pair) => self.validator().assess(pair)?,
             MateEvidence::Deferred { overlap, params } => {
-                let pair = OverlapCorrector::new(*params).correct_pair_overlap(overlap)?;
+                let pair = OverlapCorrector::new(*params).correct_pair_overlap(overlap);
                 self.validator().assess(&pair)?
             },
         };
@@ -269,7 +269,7 @@ impl<'asm, 'pair, R, V> MergeOp
     type Out = MergeContext<'asm, 'pair, V, Uncorrected>;
 
     fn merge(self) -> Result<Self::Out> {
-        let consensus = OverlapMerger::new(self.merge_params()).merge_consensus(&self)?;
+        let consensus = OverlapMerger::new(self.merge_params()).merge_consensus(self.overlap())?;
 
         let PairContext {
             config,
@@ -320,7 +320,7 @@ where
     type Out = CorrectedPairContext<'asm, 'pair, R, Unvalidated>;
 
     fn correct_with_params(self, correction: CorrectionParams) -> Result<Self::Out> {
-        let corrected_pair = OverlapCorrector::new(correction).correct_pair_overlap(&self)?;
+        let corrected_pair = OverlapCorrector::new(correction).correct_pair_overlap(self.overlap());
 
         let PairContext { config, input, .. } = self;
 
@@ -339,8 +339,6 @@ impl<'asm, 'pair, V> CorrectOp for MergeContext<'asm, 'pair, V, Uncorrected> {
 
     fn correct_with_params(self, correction: CorrectionParams) -> Result<Self::Out> {
         let corrector = OverlapCorrector::new(correction);
-        // Report malformed mate evidence before attempting consensus correction.
-        self.validate_overlap_bounds()?;
 
         let MergeContext {
             config,
