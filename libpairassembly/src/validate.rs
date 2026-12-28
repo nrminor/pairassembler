@@ -5,6 +5,8 @@
 //! documentation often calls this kind of check entropy-based, but this implementation is better
 //! described as a complexity score rather than Shannon entropy.
 
+use std::sync::LazyLock;
+
 use tracing::warn;
 
 use crate::{
@@ -599,9 +601,19 @@ fn count_mismatches_simd(left: &[u8], right: &[u8]) -> usize {
     mismatches
 }
 
+// Use the validator's f32 calculation, not the clamped f64 correction table.
+static ERROR_PROBABILITIES: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    std::array::from_fn(|q| utils::phred_to_error_prob(u8::try_from(q).expect("byte index")))
+});
+
 fn sum_errors_simd(seq: &[u8], qual: &[u8], count_undefined: bool) -> f32 {
     debug_assert_eq!(seq.len(), qual.len());
 
+    if seq.is_empty() {
+        return 0.0;
+    }
+    let table = LazyLock::force(&ERROR_PROBABILITIES);
+    // Flattening the eight-term groups can change a borderline validation decision.
     let mut total = 0.0f32;
     let (seq_chunks, seq_tail) = seq.as_chunks::<ERROR_SIMD_LANES>();
     let (qual_chunks, qual_tail) = qual.as_chunks::<ERROR_SIMD_LANES>();
@@ -609,12 +621,12 @@ fn sum_errors_simd(seq: &[u8], qual: &[u8], count_undefined: bool) -> f32 {
     debug_assert_eq!(seq_tail.len(), qual_tail.len());
 
     for idx in 0..seq_chunks.len() {
-        let probs = error_prob_chunk(seq_chunks[idx], qual_chunks[idx], count_undefined);
+        let probs = error_prob_chunk(seq_chunks[idx], qual_chunks[idx], count_undefined, table);
         total += horizontal_sum_f32x8(probs);
     }
 
     for idx in 0..seq_tail.len() {
-        total += scalar_error_prob(seq_tail[idx], qual_tail[idx], count_undefined);
+        total += scalar_error_prob(seq_tail[idx], qual_tail[idx], count_undefined, table);
     }
 
     total
@@ -624,11 +636,12 @@ fn error_prob_chunk(
     seq: [u8; ERROR_SIMD_LANES],
     qual: [u8; ERROR_SIMD_LANES],
     count_undefined: bool,
+    table: &[f32; 256],
 ) -> f32x8 {
     let mut probs = [0.0f32; ERROR_SIMD_LANES];
 
     for idx in 0..ERROR_SIMD_LANES {
-        probs[idx] = scalar_error_prob(seq[idx], qual[idx], count_undefined);
+        probs[idx] = scalar_error_prob(seq[idx], qual[idx], count_undefined, table);
     }
 
     f32x8::from(probs)
@@ -641,11 +654,11 @@ fn horizontal_sum_f32x8(values: f32x8) -> f32 {
 }
 
 #[inline]
-fn scalar_error_prob(base: u8, qual: u8, count_undefined: bool) -> f32 {
+fn scalar_error_prob(base: u8, qual: u8, count_undefined: bool, table: &[f32; 256]) -> f32 {
     if is_defined_base(base) {
-        utils::phred_to_error_prob(qual)
+        table[usize::from(qual)]
     } else if count_undefined {
-        utils::phred_to_error_prob(0)
+        table[0]
     } else {
         0.0
     }
@@ -1138,16 +1151,88 @@ mod tests {
         assert_eq!(observed, expected);
     }
 
+    // Reproduce the original reduction independently of the table and SIMD lane count.
+    fn grouped_powf(bases: &[u8], qualities: &[u8], count_undefined: bool) -> f32 {
+        assert_eq!(bases.len(), qualities.len());
+        let mut total = 0.0_f32;
+        let tail = bases.len() - bases.len() % 8;
+        for i in (0..tail).step_by(8) {
+            total += utils::sum_errors(&bases[i..i + 8], &qualities[i..i + 8], count_undefined);
+        }
+        for i in tail..bases.len() {
+            total += utils::sum_errors(&bases[i..=i], &qualities[i..=i], count_undefined);
+        }
+        total
+    }
+
     #[test]
-    fn test_simd_expected_error_sum_matches_scalar_oracle() {
-        let seq =
-            b"ACGTTGCAGATCTGACCTGAATCGTACGAGTCTAGCGTATGCTAGTCGATCGTACCTGATCGAATCGTAGCTAGTACGATCG";
-        let qual = "I".repeat(seq.len()).into_bytes();
+    fn test_expected_errors_match_grouped_powf_for_mixed_qualities() {
+        let bases = b"ACGTNAGTCGTA";
+        let qualities = [31, 4, 27, 12, 1, 38, 7, 24, 16, 3, 33, 21];
+        for count_undefined in [false, true] {
+            let expected = grouped_powf(bases, &qualities, count_undefined);
+            let actual = sum_errors_simd(bases, &qualities, count_undefined);
+            assert_eq!(actual.to_bits(), expected.to_bits());
+        }
+    }
 
-        let observed = sum_errors_simd(seq, &qual, true);
-        let expected = utils::sum_errors(seq, &qual, true);
+    #[test]
+    fn test_expected_errors_match_grouped_powf_for_every_byte_and_tail() {
+        let bases = b"ACGTacgtN?GTACGTACGTNacg";
+        for q in 0..=u8::MAX {
+            assert_eq!(
+                ERROR_PROBABILITIES[usize::from(q)].to_bits(),
+                10_f32.powf(-f32::from(q) / 10.0).to_bits()
+            );
+            let qualities = [q; 24];
+            for count_undefined in [false, true] {
+                for len in 0..=bases.len() {
+                    let expected = grouped_powf(&bases[..len], &qualities[..len], count_undefined);
+                    let actual = sum_errors_simd(&bases[..len], &qualities[..len], count_undefined);
+                    assert_eq!(
+                        actual.to_bits(),
+                        expected.to_bits(),
+                        "q={q}, len={len}, count_undefined={count_undefined}"
+                    );
+                }
+            }
+        }
+    }
 
-        assert!((observed - expected).abs() < f32::EPSILON);
+    #[test]
+    fn test_normal_decision_at_grouped_q20_boundary() {
+        let forward = b"ACGTTGCAGATCTGACCTGAATCGT";
+        let reverse = b"TGCTTGCAGATCTGACCTGAATCGT";
+        let overlap = test_overlap(
+            OverlapBounds::new(25, 0, 0),
+            forward,
+            &[20; 25],
+            reverse,
+            &[20; 25],
+        )
+        .expect("full overlap");
+        let validator = OverlapValidator::from_preset(ValidationPreset::Normal);
+        let metrics = validator.measure(&overlap).expect("valid windows");
+        assert_eq!(metrics.mismatch_count(), 3);
+        // Flattening the groups can move the normal cutoff across three mismatches.
+        let expected = f64::from(grouped_powf(forward, &[20; 25], true));
+        assert_eq!(
+            metrics.expected_overlap_error_count().to_bits(),
+            expected.to_bits()
+        );
+        let cutoff = expected * 8.0 + 1.0;
+        if 3.0 > cutoff {
+            assert!(matches!(
+                validator.evaluate(&metrics),
+                Err(Error::Validation(
+                    ValidationError::ExcessiveObservedMismatchRate { .. }
+                ))
+            ));
+        } else {
+            validator
+                .evaluate(&metrics)
+                .expect("within the normal cutoff");
+        }
     }
 
     #[test]
