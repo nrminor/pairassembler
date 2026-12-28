@@ -4,7 +4,7 @@ use std::marker::PhantomData;
 
 use crate::{
     PairOverlap, Result,
-    correct::{CorrectedMergedRead, CorrectedOrientedPair},
+    correct::{CorrectedMergedRead, CorrectedOrientedPair, CorrectionParams},
     merge::MergedConsensus,
     read::{OwnedReadPair, OwnedSequenceRead, ReadPair},
     validate::ValidationMetrics,
@@ -174,14 +174,34 @@ pub struct CorrectedPairContext<'asm, 'pair, R, V> {
     pub(super) _marker: PhantomData<V>,
 }
 
+/// Correct-first already owns corrected mates. Merge-first only needs them if validated later.
+#[derive(Clone)]
+pub(super) enum MateEvidence<'pair, 'asm> {
+    Corrected(CorrectedOrientedPair),
+    Deferred {
+        overlap: PairOverlap<'pair, 'asm>,
+        params: CorrectionParams,
+    },
+}
+
+// Do not expose the original, uncorrected mate slices in corrected context diagnostics.
+impl std::fmt::Debug for MateEvidence<'_, '_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Corrected(pair) => pair.fmt(f),
+            Self::Deferred { .. } => f.write_str("Deferred"),
+        }
+    }
+}
+
 /// Internal typestate carrier for corrected merged-stage DAG transitions.
 #[derive(Debug, Clone)]
 pub struct CorrectedMergeContext<'asm, 'pair, V> {
     pub(super) config: &'asm AssemblerConfig,
     pub(super) corrected_merged: CorrectedMergedRead,
-    pub(super) corrected_pair: CorrectedOrientedPair,
+    pub(super) evidence: MateEvidence<'pair, 'asm>,
     pub(super) validation_metrics: Option<ValidationMetrics>,
-    pub(super) _marker: PhantomData<(&'pair (), V)>,
+    pub(super) _marker: PhantomData<V>,
 }
 
 impl<'asm, 'pair, R, O, V, M, C> PairContext<'asm, 'pair, R, O, V, M, C>

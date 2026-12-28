@@ -8,7 +8,6 @@ use crate::{
     merge::OverlapMerger,
     overlap::{OrientedPairSlices, OverlapFinder},
     read::OwnedSequenceRead,
-    validate::ValidationMetrics,
 };
 
 use super::{
@@ -16,7 +15,9 @@ use super::{
     OverlapOutcome, OverlapSearch, PairReady, SeqRecordView, ValidatedContext,
     ValidatedCorrectedContext, ValidatedCorrectedMergedContext, ValidatedMergedContext,
     capability::{AssemblyContext, HasPairOverlap, HasValidationMetrics},
-    context::{CorrectedMergeContext, CorrectedPairContext, MergeContext, PairContext},
+    context::{
+        CorrectedMergeContext, CorrectedPairContext, MateEvidence, MergeContext, PairContext,
+    },
     typestate::{
         Corrected, Merged, NoOverlapFound, OverlapFound, Uncorrected, Unmerged, Unvalidated,
         Validated,
@@ -49,23 +50,15 @@ pub(crate) trait OverlapOp<'pair, 'scratch>: AssemblyContext + Sized {
     }
 }
 
-pub(crate) trait ValidateOp:
-    AssemblyContext<OverlapState = OverlapFound> + HasPairOverlap + Sized
-{
+pub(crate) trait ValidateOp: AssemblyContext<OverlapState = OverlapFound> + Sized {
     type Out: AssemblyContext<
             OverlapState = OverlapFound,
             ValidationState = Validated,
-            MergeState = <Self as AssemblyContext>::MergeState,
-            CorrectionState = <Self as AssemblyContext>::CorrectionState,
-        > + HasPairOverlap
-        + HasValidationMetrics;
+            MergeState = Self::MergeState,
+            CorrectionState = Self::CorrectionState,
+        > + HasValidationMetrics;
 
-    fn into_validated(self, metrics: ValidationMetrics) -> Self::Out;
-
-    fn validate(self) -> Result<Self::Out> {
-        let metrics = self.validator().assess(&self)?;
-        Ok(self.into_validated(metrics))
-    }
+    fn validate(self) -> Result<Self::Out>;
 }
 
 pub(crate) trait ValidatePredicateOp:
@@ -82,7 +75,7 @@ pub(crate) trait MergeOp:
             ValidationState = <Self as AssemblyContext>::ValidationState,
             MergeState = Merged,
             CorrectionState = <Self as AssemblyContext>::CorrectionState,
-        > + HasPairOverlap;
+        >;
 
     fn merge(self) -> Result<Self::Out>;
 }
@@ -159,7 +152,8 @@ where
 {
     type Out = ValidatedContext<'asm, 'pair, R>;
 
-    fn into_validated(self, metrics: ValidationMetrics) -> Self::Out {
+    fn validate(self) -> Result<Self::Out> {
+        let metrics = self.validator().assess(&self)?;
         let PairContext {
             config,
             input,
@@ -168,14 +162,14 @@ where
             ..
         } = self;
 
-        PairContext {
+        Ok(PairContext {
             config,
             input,
             read_pair,
             overlap,
             validation_metrics: Some(metrics),
             _marker: PhantomData,
-        }
+        })
     }
 }
 
@@ -185,7 +179,8 @@ where
 {
     type Out = ValidatedCorrectedContext<'asm, 'pair, R>;
 
-    fn into_validated(self, metrics: ValidationMetrics) -> Self::Out {
+    fn validate(self) -> Result<Self::Out> {
+        let metrics = self.validator().assess(&self)?;
         let CorrectedPairContext {
             config,
             input,
@@ -194,20 +189,21 @@ where
             _marker: _,
         } = self;
 
-        CorrectedPairContext {
+        Ok(CorrectedPairContext {
             config,
             input,
             corrected_pair,
             validation_metrics: Some(metrics),
             _marker: PhantomData,
-        }
+        })
     }
 }
 
 impl<'asm, 'pair, C> ValidateOp for MergeContext<'asm, 'pair, Unvalidated, C> {
     type Out = MergeContext<'asm, 'pair, Validated, C>;
 
-    fn into_validated(self, metrics: ValidationMetrics) -> Self::Out {
+    fn validate(self) -> Result<Self::Out> {
+        let metrics = self.validator().assess(&self)?;
         let MergeContext {
             config,
             consensus,
@@ -215,34 +211,41 @@ impl<'asm, 'pair, C> ValidateOp for MergeContext<'asm, 'pair, Unvalidated, C> {
             ..
         } = self;
 
-        MergeContext {
+        Ok(MergeContext {
             config,
             consensus,
             overlap,
             validation_metrics: Some(metrics),
             _marker: PhantomData,
-        }
+        })
     }
 }
 
 impl<'asm, 'pair> ValidateOp for CorrectedMergeContext<'asm, 'pair, Unvalidated> {
     type Out = CorrectedMergeContext<'asm, 'pair, Validated>;
 
-    fn into_validated(self, metrics: ValidationMetrics) -> Self::Out {
+    fn validate(self) -> Result<Self::Out> {
+        let metrics = match &self.evidence {
+            MateEvidence::Corrected(pair) => self.validator().assess(pair)?,
+            MateEvidence::Deferred { overlap, params } => {
+                let pair = OverlapCorrector::new(*params).correct_pair_overlap(overlap);
+                self.validator().assess(&pair)?
+            },
+        };
         let CorrectedMergeContext {
             config,
             corrected_merged,
-            corrected_pair,
+            evidence,
             ..
         } = self;
 
-        CorrectedMergeContext {
+        Ok(CorrectedMergeContext {
             config,
             corrected_merged,
-            corrected_pair,
+            evidence,
             validation_metrics: Some(metrics),
             _marker: PhantomData,
-        }
+        })
     }
 }
 
@@ -266,7 +269,7 @@ impl<'asm, 'pair, R, V> MergeOp
     type Out = MergeContext<'asm, 'pair, V, Uncorrected>;
 
     fn merge(self) -> Result<Self::Out> {
-        let consensus = OverlapMerger::new(self.merge_params()).merge_consensus(&self)?;
+        let consensus = OverlapMerger::new(self.merge_params()).merge_consensus(self.overlap())?;
 
         let PairContext {
             config,
@@ -301,7 +304,7 @@ impl<'asm, 'pair, R, V> MergeOp for CorrectedPairContext<'asm, 'pair, R, V> {
         Ok(CorrectedMergeContext {
             config,
             corrected_merged,
-            corrected_pair,
+            evidence: MateEvidence::Corrected(corrected_pair),
             validation_metrics,
             _marker: PhantomData,
         })
@@ -317,7 +320,7 @@ where
     type Out = CorrectedPairContext<'asm, 'pair, R, Unvalidated>;
 
     fn correct_with_params(self, correction: CorrectionParams) -> Result<Self::Out> {
-        let corrected_pair = OverlapCorrector::new(correction).correct_pair_overlap(&self)?;
+        let corrected_pair = OverlapCorrector::new(correction).correct_pair_overlap(self.overlap());
 
         let PairContext { config, input, .. } = self;
 
@@ -336,7 +339,6 @@ impl<'asm, 'pair, V> CorrectOp for MergeContext<'asm, 'pair, V, Uncorrected> {
 
     fn correct_with_params(self, correction: CorrectionParams) -> Result<Self::Out> {
         let corrector = OverlapCorrector::new(correction);
-        let corrected_pair = corrector.correct_pair_overlap(&self)?;
 
         let MergeContext {
             config,
@@ -348,7 +350,10 @@ impl<'asm, 'pair, V> CorrectOp for MergeContext<'asm, 'pair, V, Uncorrected> {
         Ok(CorrectedMergeContext {
             config,
             corrected_merged,
-            corrected_pair,
+            evidence: MateEvidence::Deferred {
+                overlap,
+                params: correction,
+            },
             validation_metrics: None,
             _marker: PhantomData,
         })

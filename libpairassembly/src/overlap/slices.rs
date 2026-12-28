@@ -156,8 +156,10 @@ pub(crate) trait HasOrientedPairSlices: private::Sealed {
             .into());
         }
 
-        let fwd_end = bounds.fwd_end_offset();
-        let rev_end = bounds.rev_end_offset();
+        // Reject even offsets whose inclusive end would overflow usize.
+        let last = bounds.overlap_len() - 1;
+        let fwd_end = bounds.fwd_start_offset().saturating_add(last);
+        let rev_end = bounds.rev_start_offset().saturating_add(last);
 
         let fwd_len = self.forward_len();
         if fwd_end >= fwd_len {
