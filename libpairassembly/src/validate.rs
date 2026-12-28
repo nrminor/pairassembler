@@ -808,6 +808,10 @@ mod utils {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use proptest::prelude::*;
+
     use super::{utils, *};
     use crate::{
         Error,
@@ -854,6 +858,61 @@ mod tests {
     fn test_encode_kmer_rejects_invalid_bases() {
         assert!(utils::encode_kmer(b"ACN").is_none());
         assert!(utils::encode_kmer(b"XYZ").is_none());
+    }
+
+    fn literal_crossing(bases: &[u8], k: usize, threshold: usize, from_tail: bool) -> usize {
+        let bases = bases.to_ascii_uppercase();
+        let mut counts = BTreeMap::new();
+        for distance in k..=bases.len() {
+            let start = if from_tail {
+                bases.len() - distance
+            } else {
+                distance - k
+            };
+            let word = &bases[start..start + k];
+            if word.iter().all(|base| b"ACGT".contains(base)) {
+                *counts.entry(word).or_insert(0usize) += 1;
+                // Recompute from literal frequencies rather than incrementing a running score.
+                let score = 4 * counts.len() + counts.values().filter(|&&n| n >= 2).count();
+                if score >= threshold {
+                    return distance;
+                }
+            }
+        }
+        bases.len() + 1
+    }
+
+    proptest! {
+        #[test]
+        fn complexity_matches_literal_words_from_either_end(
+            runs in prop::collection::vec((
+                prop_oneof![
+                    8 => prop::sample::select(b"ACGTacgt".to_vec()),
+                    1 => Just(b'N'),
+                    1 => any::<u8>(),
+                ],
+                prop_oneof![3 => Just(1usize), 1 => 2usize..=8],
+            ), 0..32),
+            threshold in 0usize..=64,
+        ) {
+            let bases: Vec<_> = runs.into_iter()
+                .flat_map(|(base, len)| std::iter::repeat_n(base, len))
+                .collect();
+            for k in 1..=4 {
+                for score in [0, 5, threshold] {
+                    prop_assert_eq!(
+                        utils::min_overlap_by_complexity_head(&bases, k, score),
+                        literal_crossing(&bases, k, score, false),
+                        "head k={}, score={}", k, score
+                    );
+                    prop_assert_eq!(
+                        utils::min_overlap_by_complexity_tail(&bases, k, score),
+                        literal_crossing(&bases, k, score, true),
+                        "tail k={}, score={}", k, score
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1193,6 +1252,27 @@ mod tests {
             total += utils::sum_errors(&bases[i..=i], &qualities[i..=i], count_undefined);
         }
         total
+    }
+
+    proptest! {
+        #[test]
+        fn expected_error_bits_match_grouped_powf(
+            pairs in prop::collection::vec((
+                prop_oneof![
+                    6 => prop::sample::select(b"ACGT".to_vec()),
+                    1 => prop::sample::select(b"acgtN".to_vec()),
+                    1 => any::<u8>(),
+                ],
+                prop_oneof![2 => 0u8..=45, 1 => any::<u8>()],
+            ), 0..=96),
+        ) {
+            let (bases, qualities): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+            for count_undefined in [false, true] {
+                let actual = sum_errors_simd(&bases, &qualities, count_undefined);
+                let expected = grouped_powf(&bases, &qualities, count_undefined);
+                prop_assert_eq!(actual.to_bits(), expected.to_bits(), "count_undefined={}", count_undefined);
+            }
+        }
     }
 
     #[test]
