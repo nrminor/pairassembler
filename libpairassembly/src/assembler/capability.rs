@@ -203,15 +203,18 @@ impl<'scratch, 'pair, V, C> HasPairOverlap for MergeContext<'scratch, 'pair, V, 
     }
 }
 
-impl<V> HasPairOverlap for CorrectedMergeContext<'_, '_, V> {
-    type Slices = CorrectedOrientedPair;
+impl private::Sealed for CorrectedOrientedPair {}
+impl PairState for CorrectedOrientedPair {}
 
-    fn pair_slices(&self) -> Result<&Self::Slices> {
-        Ok(&self.corrected_pair)
+impl HasPairOverlap for CorrectedOrientedPair {
+    type Slices = Self;
+
+    fn pair_slices(&self) -> Result<&Self> {
+        Ok(self)
     }
 
     fn overlap_bounds(&self) -> Result<OverlapBounds> {
-        Ok(self.corrected_pair.overlap_bounds())
+        Ok(CorrectedOrientedPair::overlap_bounds(self))
     }
 }
 

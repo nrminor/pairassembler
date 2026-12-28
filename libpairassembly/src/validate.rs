@@ -723,62 +723,70 @@ mod utils {
         k: usize,
         min_score: usize,
     ) -> usize {
-        let mut seen_once = FxHashSet::default();
-        let mut seen_twice = FxHashSet::default();
-
-        let mut singleton_count = 0;
-        let mut doubleton_count = 0;
-
-        for (i, kmer) in bases.windows(k).enumerate() {
-            // let kmer = &bases[i..i + k];
-            let Some(code) = encode_kmer(kmer) else {
-                continue;
-            };
-
-            if !seen_once.contains(&code) && !seen_twice.contains(&code) {
-                seen_once.insert(code);
-                singleton_count += 1;
-            } else if seen_once.contains(&code) {
-                seen_once.remove(&code);
-                seen_twice.insert(code);
-                doubleton_count += 1;
-            }
-
-            if singleton_count * 4 + doubleton_count >= min_score {
-                return i + k;
-            }
-        }
-
-        bases.len() + 1
+        min_overlap(bases.windows(k), k, min_score).unwrap_or(bases.len() + 1)
     }
 
-    pub(super) fn min_overlap_by_complexity_tail(bases: &[u8], k: usize, minscore: usize) -> usize {
-        let mut seen_once = FxHashSet::default();
-        let mut seen_twice = FxHashSet::default();
+    pub(super) fn min_overlap_by_complexity_tail(
+        bases: &[u8],
+        k: usize,
+        min_score: usize,
+    ) -> usize {
+        min_overlap(bases.windows(k).rev(), k, min_score).unwrap_or(bases.len() + 1)
+    }
 
-        let mut singleton_count = 0;
-        let mut doubleton_count = 0;
+    fn min_overlap<'a>(
+        windows: impl Iterator<Item = &'a [u8]>,
+        k: usize,
+        min_score: usize,
+    ) -> Option<usize> {
+        // At most 4^3 codes: one bit per code in each occurrence mask.
+        if (1..=3).contains(&k) {
+            let (mut seen, mut repeated) = (0u64, 0u64);
+            scan(windows, k, min_score, |code| {
+                let bit = 1u64 << code;
+                if seen & bit == 0 {
+                    seen |= bit;
+                    4
+                } else if repeated & bit == 0 {
+                    repeated |= bit;
+                    1
+                } else {
+                    0
+                }
+            })
+        } else {
+            let (mut once, mut repeated) = (FxHashSet::default(), FxHashSet::default());
+            scan(windows, k, min_score, |code| {
+                if repeated.contains(&code) {
+                    0
+                } else if once.remove(&code) {
+                    repeated.insert(code);
+                    1
+                } else {
+                    once.insert(code);
+                    4
+                }
+            })
+        }
+    }
 
-        for (i, kmer) in bases.windows(k).enumerate().rev() {
-            let Some(code) = encode_kmer(kmer) else {
+    fn scan<'a>(
+        windows: impl Iterator<Item = &'a [u8]>,
+        k: usize,
+        min_score: usize,
+        mut increment: impl FnMut(u64) -> usize,
+    ) -> Option<usize> {
+        let mut score = 0;
+        for (offset, window) in windows.enumerate() {
+            let Some(code) = encode_kmer(window) else {
                 continue;
             };
-
-            if !seen_once.contains(&code) && !seen_twice.contains(&code) {
-                seen_once.insert(code);
-                singleton_count += 1;
-            } else if seen_once.contains(&code) {
-                seen_once.remove(&code);
-                seen_twice.insert(code);
-                doubleton_count += 1;
-            }
-
-            if singleton_count * 4 + doubleton_count >= minscore {
-                return bases.len() - i;
+            score += increment(code);
+            if score >= min_score {
+                return Some(offset + k);
             }
         }
-
-        bases.len() + 1
+        None
     }
 
     pub(super) fn phred_to_error_prob(phred: u8) -> f32 {
@@ -846,6 +854,28 @@ mod tests {
     fn test_encode_kmer_rejects_invalid_bases() {
         assert!(utils::encode_kmer(b"ACN").is_none());
         assert!(utils::encode_kmer(b"XYZ").is_none());
+    }
+
+    #[test]
+    fn test_complexity_crossings_count_invalid_offsets_and_saturate_repeats() {
+        // TTT is code 63. A fourth T reaches five; further repeats add nothing.
+        for k in 1..=4 {
+            let bases = b"NtTtTtTNAaaa";
+            let head = |score| utils::min_overlap_by_complexity_head(bases, k, score);
+            let tail = |score| utils::min_overlap_by_complexity_tail(bases, k, score);
+            assert_eq!(head(0), k + 1);
+            assert_eq!(head(4), k + 1);
+            assert_eq!(head(5), k + 2);
+            assert_eq!(head(6), 8 + k);
+            assert_eq!(tail(4), k);
+            assert_eq!(tail(6), 5 + k);
+            assert_eq!(head(11), bases.len() + 1);
+            assert_eq!(tail(11), bases.len() + 1);
+            assert_eq!(
+                utils::min_overlap_by_complexity_head(&bases[..k - 1], k, 0),
+                k
+            );
+        }
     }
 
     #[test]
