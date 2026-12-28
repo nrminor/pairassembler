@@ -1,11 +1,11 @@
 use super::common::{expect_found, rec, validation_demo_pair};
 use crate::{
-    Error,
+    CorrectionParams, Error,
     assembler::{
         Assembler, HasValidationMetrics, OverlapParams, OverlapValidator, PairInput, TiePolicy,
-        ValidatedContext,
+        ValidatedContext, context::MateEvidence, ops::CorrectOp,
     },
-    errors::OverlapError,
+    errors::{CorrectionError, OverlapError, ValidationError},
     prelude::utils::reverse_complement,
     validate::ValidationPreset,
 };
@@ -454,7 +454,12 @@ fn test_corrected_merged_context_validates_corrected_overlap() {
         .merge()
         .expect("merge should retain overlap evidence for later correction and validation");
 
-    assert!(merged.clone().validate().is_err());
+    assert!(matches!(
+        merged.clone().validate(),
+        Err(Error::Validation(
+            ValidationError::ExcessiveObservedMismatchRate { .. }
+        ))
+    ));
 
     let validated_corrected_merged = merged
         .correct()
@@ -468,6 +473,100 @@ fn test_corrected_merged_context_validates_corrected_overlap() {
             .mismatch_count(),
         0
     );
+}
+
+#[test]
+fn test_merge_first_defers_the_requested_mate_correction_until_validation() {
+    let mut asm = Assembler::builder()
+        .with_overlap_params(
+            OverlapParams::default()
+                .with_min_overlap(3)
+                .with_min_comparisons(3),
+        )
+        .with_validator(
+            OverlapValidator::from_preset(ValidationPreset::Strict)
+                .with_k(1)
+                .with_min_complexity_score(4),
+        )
+        .build()
+        .expect("valid config");
+    let pair = PairInput::new(
+        rec("read", "ACGTACGT", "IIIIIIII"),
+        rec("read", "TCGTACGT", "IIIIIIII"),
+    );
+    let overlap = expect_found(
+        asm.on_pair(&pair)
+            .expect("input")
+            .find_overlap()
+            .expect("search"),
+    );
+    // Retain the mismatch, but lower the qualities enough to pass strict validation.
+    let params = CorrectionParams::default()
+        .quality_only()
+        .with_max_output_qual(10);
+    let merged = overlap.clone().merge().expect("merge");
+    let deferred = merged
+        .correct_with_params(params)
+        .expect("correct consensus");
+    assert!(matches!(deferred.evidence, MateEvidence::Deferred { .. }));
+    assert_eq!(format!("{:?}", deferred.evidence), "Deferred");
+    let output = deferred.clone().into_owned_read().expect("direct output");
+    assert_eq!(output.sequence(), "ACGTACGT");
+    assert!(output.quality_bytes().iter().all(|&q| q <= b'+'));
+    let validated = deferred.validate().expect("use corrected qualities");
+    let eager = overlap
+        .correct_with_params(params)
+        .expect("correct mates")
+        .merge()
+        .expect("merge");
+    assert!(matches!(eager.evidence, MateEvidence::Corrected(_)));
+    let reference = eager.validate().expect("validate existing mates");
+    let metrics = validated.validation_metrics();
+    assert_eq!(metrics.mismatch_count(), 1);
+    assert_eq!(
+        metrics.expected_overlap_error_count().to_bits(),
+        reference
+            .validation_metrics()
+            .expected_overlap_error_count()
+            .to_bits()
+    );
+    assert_eq!(
+        validated.into_owned_read().expect("validated output"),
+        output
+    );
+}
+
+#[test]
+fn test_merge_first_reports_malformed_consensus_during_correction() {
+    let mut asm = Assembler::builder()
+        .with_overlap_params(
+            OverlapParams::default()
+                .with_min_overlap(3)
+                .with_min_comparisons(3),
+        )
+        .build()
+        .expect("valid config");
+    let pair = PairInput::new(
+        rec("read", "ACGTACGT", "IIIIIIII"),
+        rec("read", "ACGTACGT", "IIIIIIII"),
+    );
+    let overlap = expect_found(
+        asm.on_pair(&pair)
+            .expect("input")
+            .find_overlap()
+            .expect("search"),
+    );
+    let mut merged = overlap.merge().expect("merge");
+    merged.consensus.quality_scores.push(20);
+    assert!(matches!(
+        merged.correct(),
+        Err(Error::Correction(
+            CorrectionError::ConsensusLengthMismatch {
+                seq_len: 8,
+                qual_len: 9
+            }
+        ))
+    ));
 }
 
 #[test]

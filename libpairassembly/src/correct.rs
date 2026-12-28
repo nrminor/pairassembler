@@ -369,7 +369,7 @@ impl CorrectedOrientedPair {
     /// Returns an error if the retained overlap bounds are inconsistent with the corrected slices
     /// buffers, or if the resulting consensus violates sequence/quality length invariants.
     pub(crate) fn to_merged_consensus(&self) -> Result<MergedConsensus> {
-        self.validate_overlap_bounds(self.overlap_bounds)?;
+        HasOrientedPairSlices::validate_overlap_bounds(self, self.overlap_bounds)?;
 
         let fwd_start = self.overlap_bounds.fwd_start_offset();
         let fwd_end = self.overlap_bounds.forward_range().end;

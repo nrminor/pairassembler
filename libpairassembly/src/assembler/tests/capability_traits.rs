@@ -3,8 +3,8 @@ use crate::{
         AssemblyContext, Corrected, CorrectedContext, CorrectedMergedContext, HasPairOverlap,
         HasValidationMetrics, Merged, NoOverlapContext, NoOverlapFound, OverlapContext,
         OverlapFound, OverlapUnsearched, PairReady, PairState, Uncorrected, Unmerged, Unvalidated,
-        ValidatedContext, ValidatedCorrectedContext, ValidatedCorrectedMergedContext,
-        ValidatedMergedContext,
+        Validated, ValidatedContext, ValidatedCorrectedContext, ValidatedCorrectedMergedContext,
+        ValidatedMergedContext, ops::ValidateOp,
     },
     test_fixtures::TupleRecord,
     validate::ValidatedOverlap,
@@ -80,14 +80,15 @@ where
 {
 }
 
-fn assert_corrected_merged_context_caps<'asm>()
+fn assert_corrected_merged_context_caps<'asm, 'pair>()
 where
-    CorrectedMergedContext<'asm, 'asm>: PairState
+    CorrectedMergedContext<'asm, 'pair>: PairState
         + AssemblyContext<
             OverlapState = OverlapFound,
+            ValidationState = Unvalidated,
             MergeState = Merged,
             CorrectionState = Corrected,
-        > + HasPairOverlap,
+        > + ValidateOp<Out = ValidatedCorrectedMergedContext<'asm, 'pair>>,
 {
 }
 
@@ -104,9 +105,15 @@ where
 {
 }
 
-fn assert_validated_corrected_merged_context_caps<'asm>()
+fn assert_validated_corrected_merged_context_caps<'asm, 'pair>()
 where
-    ValidatedCorrectedMergedContext<'asm, 'asm>: PairState + HasPairOverlap + HasValidationMetrics,
+    ValidatedCorrectedMergedContext<'asm, 'pair>: PairState
+        + AssemblyContext<
+            OverlapState = OverlapFound,
+            ValidationState = Validated,
+            MergeState = Merged,
+            CorrectionState = Corrected,
+        > + HasValidationMetrics,
 {
 }
 
@@ -120,6 +127,6 @@ fn test_capability_trait_coverage_compile_assertions() {
     assert_validated_corrected_context_caps::<'static, 'static, TupleRecord>();
     assert_validated_overlap_caps::<'static>();
     assert_validated_merged_context_caps::<'static, 'static>();
-    assert_corrected_merged_context_caps::<'static>();
-    assert_validated_corrected_merged_context_caps::<'static>();
+    assert_corrected_merged_context_caps::<'static, 'static>();
+    assert_validated_corrected_merged_context_caps::<'static, 'static>();
 }
