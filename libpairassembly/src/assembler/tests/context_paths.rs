@@ -1,12 +1,16 @@
+use proptest::prelude::*;
+
 use super::common::{expect_found, rec, validation_demo_pair};
 use crate::{
     CorrectionParams, Error,
     assembler::{
-        Assembler, HasValidationMetrics, OverlapParams, OverlapValidator, PairInput, TiePolicy,
-        ValidatedContext, context::MateEvidence, ops::CorrectOp,
+        Assembler, CorrectedMergedContext, HasValidationMetrics, OverlapParams, OverlapValidator,
+        PairInput, TiePolicy, ValidatedContext, context::MateEvidence, ops::CorrectOp,
     },
     errors::{CorrectionError, OverlapError, ValidationError},
+    overlap::HasOrientedPairSlices,
     prelude::utils::reverse_complement,
+    test_fixtures::TupleRecord,
     validate::ValidationPreset,
 };
 
@@ -567,6 +571,95 @@ fn test_merge_first_reports_malformed_consensus_during_correction() {
             }
         ))
     ));
+}
+
+prop_compose! {
+    fn correction_pair()(
+        shared in "[ACGT]{20,48}", differences in 0..=3usize,
+        left in 0..=12usize, right in 0..=12usize, swap in any::<bool>(),
+        phase1 in 0..36usize, phase2 in 0..36usize,
+    ) -> PairInput<TupleRecord> {
+        // At most three differences in at least twenty bases always pass the default search.
+        let mut first = "T".repeat(left) + &shared;
+        let mut second: String = shared.chars().take(differences)
+            .map(|base| if base == 'A' { 'C' } else { 'A' }).collect();
+        second.push_str(&shared[differences..]);
+        second.push_str(&"C".repeat(right));
+        if swap {
+            std::mem::swap(&mut first, &mut second);
+        }
+        // Independent Phred ramps make shifts and reversals visible in both mates.
+        let qualities = |phase, len| {
+            (5u8..=40).cycle().skip(phase).take(len).map(|q| char::from(q + 33)).collect::<String>()
+        };
+        PairInput::new(
+            rec("pair", &first, &qualities(phase1, first.len())),
+            rec("pair", &reverse_complement(&second), &qualities(phase2, second.len())),
+        )
+    }
+}
+
+proptest! {
+    #[test]
+    fn corrected_evidence_agrees_across_operation_orders(
+        pair in correction_pair(), cap in 8..=40u8, threshold in 0..=30u8,
+        quality_only in any::<bool>(),
+    ) {
+        // Keep complexity permissive so only the quality-aware mismatch cutoff can reject.
+        let validator = OverlapValidator::from_preset(ValidationPreset::Strict)
+            .with_k(1).with_min_complexity_score(4);
+        let mut asm = Assembler::builder().with_validator(validator).build().expect("valid config");
+        let found = expect_found(asm.on_pair(&pair).expect("input").find_overlap().expect("search"));
+        let mut params = CorrectionParams::default()
+            .with_max_output_qual(cap).with_min_base_correction_delta_q(threshold);
+        if quality_only {
+            params = params.quality_only();
+        }
+        let deferred = found.clone().merge().expect("merge")
+            .correct_with_params(params).expect("correct consensus");
+        let ready = found.correct_with_params(params).expect("correct mates")
+            .merge().expect("merge corrected mates");
+
+        let evidence = |merged: CorrectedMergedContext<'_, '_>| match merged.validate() {
+            Ok(validated) => {
+                let m = validated.validation_metrics();
+                Ok((m.overlap_len(), m.min_informative_overlap_len(), m.mismatch_count(),
+                    m.expected_overlap_error_count().to_bits()))
+            }
+            Err(Error::Validation(ValidationError::ExcessiveObservedMismatchRate {
+                min_complexity_score, k, observed_error_rate, maximum_expected_error_rate,
+            })) => Err((min_complexity_score, k, observed_error_rate.to_bits(),
+                maximum_expected_error_rate.to_bits())),
+            Err(error) => panic!("unexpected validation error: {error:?}"),
+        };
+        prop_assert_eq!(evidence(deferred), evidence(ready));
+    }
+
+    #[test]
+    fn correction_preserves_mate_geometry_and_aligns_windows(pair in correction_pair()) {
+        let mut asm = Assembler::default();
+        let found = expect_found(asm.on_pair(&pair).expect("input").find_overlap().expect("search"));
+        let original = *found.overlap();
+        let corrected = found.correct().expect("correct mates").corrected_pair;
+        let bounds = corrected.overlap_bounds();
+        prop_assert_eq!(bounds, original.bounds());
+        let (fwd, rev) = corrected.sequences();
+        let (fq, rq) = corrected.quality_score_bytes();
+        let (old_fwd, old_rev) = original.oriented_slices().sequences();
+        let (old_fq, old_rq) = original.oriented_slices().quality_score_bytes();
+        let left = bounds.forward_range();
+        let right = bounds.reverse_range();
+        for (before, after, window) in [
+            (old_fwd, fwd, &left), (old_rev, rev, &right),
+            (old_fq, fq, &left), (old_rq, rq, &right),
+        ] {
+            prop_assert_eq!(before.len(), after.len());
+            prop_assert_eq!(&before[..window.start], &after[..window.start]);
+            prop_assert_eq!(&before[window.end..], &after[window.end..]);
+        }
+        prop_assert_eq!(&fwd[left.clone()], &rev[right.clone()]);
+        prop_assert_eq!(&fq[left], &rq[right]);
+    }
 }
 
 #[test]
